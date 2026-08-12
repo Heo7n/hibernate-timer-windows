@@ -1,0 +1,248 @@
+﻿<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="定时休眠" Width="470" SizeToContent="Height"
+        MinWidth="420" MaxWidth="620" MinHeight="250" MaxHeight="760" WindowStartupLocation="CenterScreen"
+        ResizeMode="CanResizeWithGrip" Background="#F6F7F9"
+        FontFamily="Segoe UI Variable Text,Microsoft YaHei UI,Segoe UI"
+        TextOptions.TextFormattingMode="Display" UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+    <Window.Icon>
+        <DrawingImage>
+            <DrawingImage.Drawing>
+                <DrawingGroup>
+                    <GeometryDrawing Brush="#2563EB" Geometry="M8,0 A8,8 0 1 1 7.99,0"/>
+                    <GeometryDrawing Brush="White" Geometry="M7,3 L9,3 L9,8 L13,10 L12,12 L7,9 Z"/>
+                </DrawingGroup>
+            </DrawingImage.Drawing>
+        </DrawingImage>
+    </Window.Icon>
+    <Window.Resources>
+        <Storyboard x:Key="ToastIn">
+            <DoubleAnimation Storyboard.TargetName="Toast" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.15"/>
+        </Storyboard>
+        <SolidColorBrush x:Key="Primary" Color="#2563EB"/>
+        <SolidColorBrush x:Key="PrimaryHover" Color="#1D4ED8"/>
+        <SolidColorBrush x:Key="PrimaryPressed" Color="#1E40AF"/>
+        <SolidColorBrush x:Key="TextMain" Color="#171A21"/>
+        <SolidColorBrush x:Key="TextMuted" Color="#667085"/>
+        <SolidColorBrush x:Key="Border" Color="#E4E7EC"/>
+
+        <Style x:Key="PrimaryButton" TargetType="Button">
+            <Setter Property="MinHeight" Value="48"/>
+            <Setter Property="Padding" Value="18,0"/>
+            <Setter Property="Background" Value="{StaticResource Primary}"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="8">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="{StaticResource PrimaryHover}"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="{StaticResource PrimaryPressed}"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.45"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#93C5FD"/><Setter TargetName="Bd" Property="BorderThickness" Value="2"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="OutlineButton" TargetType="Button">
+            <Setter Property="MinHeight" Value="44"/>
+            <Setter Property="Padding" Value="16,0"/>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="Foreground" Value="#344054"/>
+            <Setter Property="BorderBrush" Value="{StaticResource Border}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#F9FAFB"/><Setter TargetName="Bd" Property="BorderBrush" Value="#98A2B3"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#F2F4F7"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.45"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource Primary}"/><Setter TargetName="Bd" Property="BorderThickness" Value="2"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource OutlineButton}">
+            <Setter Property="Foreground" Value="#B42318"/>
+        </Style>
+
+        <Style x:Key="PresetChoice" TargetType="RadioButton">
+            <Setter Property="MinHeight" Value="42"/>
+            <Setter Property="Margin" Value="4"/>
+            <Setter Property="Foreground" Value="#344054"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Bd" Background="White" BorderBrush="{StaticResource Border}" BorderThickness="1" CornerRadius="8">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#98A2B3"/></Trigger>
+                            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#EFF6FF"/><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource Primary}"/><Setter TargetName="Bd" Property="BorderThickness" Value="2"/><Setter Property="Foreground" Value="#1D4ED8"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource Primary}"/><Setter TargetName="Bd" Property="BorderThickness" Value="2"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="InputBox" TargetType="TextBox">
+            <Setter Property="MinHeight" Value="44"/>
+            <Setter Property="Padding" Value="14,0"/>
+            <Setter Property="FontSize" Value="16"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Background" Value="White"/>
+            <Setter Property="BorderBrush" Value="{StaticResource Border}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8">
+                            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource Primary}"/><Setter TargetName="Bd" Property="BorderThickness" Value="2"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+    <Border Padding="24,18,24,18">
+        <StackPanel>
+            <TextBlock Text="定时休眠" FontSize="19" FontWeight="SemiBold" Foreground="{StaticResource TextMain}"/>
+            <TextBlock x:Name="HeaderHint" Text="设置成功后可关闭程序，计划仍会执行" Margin="0,3,0,0" FontSize="12" Foreground="{StaticResource TextMuted}"/>
+
+            <Border x:Name="UnavailableView" Visibility="Collapsed" Margin="0,22,0,0" Padding="18" Background="#FFFBEB" BorderBrush="#FDE68A" BorderThickness="1" CornerRadius="12">
+                <StackPanel>
+                    <TextBlock x:Name="UnavailableTitle" Text="尚未启用休眠" Focusable="True" TextWrapping="Wrap" FontSize="16" FontWeight="SemiBold" Foreground="#92400E"/>
+                    <TextBlock x:Name="UnavailableBody" Margin="0,8,0,0" TextWrapping="Wrap" FontSize="13" LineHeight="20" Foreground="#78350F"/>
+                    <Button x:Name="EnableHibernateButton" Content="启用休眠" Style="{StaticResource PrimaryButton}" Margin="0,18,0,0"/>
+                    <Button x:Name="RecheckButton" Content="重新检测" Style="{StaticResource OutlineButton}" Margin="0,10,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <Border x:Name="EditorView" Visibility="Collapsed" Margin="0,16,0,0" Padding="20" Background="White" BorderBrush="{StaticResource Border}" BorderThickness="1" CornerRadius="12">
+            <StackPanel>
+                <TextBlock x:Name="EditorTitle" Text="多久后休眠？" HorizontalAlignment="Center" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource TextMain}"/>
+                <TextBlock x:Name="EditorSubtitle" Text="选择常用时长，或在下方自定义" Margin="0,5,0,0" HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMuted}"/>
+                <TextBlock x:Name="CurrentPlanText" Visibility="Collapsed" Margin="0,6,0,0" HorizontalAlignment="Center" FontSize="12" Foreground="{StaticResource TextMuted}"/>
+
+                <Border Margin="0,18,0,0" Padding="4" Background="#F2F4F7" CornerRadius="10">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <RadioButton x:Name="Preset30" Grid.Column="0" Content="30 分钟" GroupName="DurationPreset" Style="{StaticResource PresetChoice}"/>
+                    <RadioButton x:Name="Preset60" Grid.Column="1" Content="1 小时" GroupName="DurationPreset" Style="{StaticResource PresetChoice}"/>
+                    <RadioButton x:Name="Preset120" Grid.Column="2" Content="2 小时" GroupName="DurationPreset" Style="{StaticResource PresetChoice}"/>
+                    <RadioButton x:Name="Preset240" Grid.Column="3" Content="4 小时" GroupName="DurationPreset" Style="{StaticResource PresetChoice}"/>
+                </Grid>
+                </Border>
+
+                <TextBlock Text="自定义时长" Margin="0,18,0,7" FontSize="12" FontWeight="SemiBold" Foreground="#475467"/>
+                <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="138"/></Grid.ColumnDefinitions>
+                    <TextBox x:Name="AmountInput" Grid.Column="0" Text="2" MaxLength="10" Style="{StaticResource InputBox}" AutomationProperties.Name="等待时长" AutomationProperties.HelpText="输入 1 分钟到 720 小时之间的数值"/>
+                    <ComboBox x:Name="UnitInput" Grid.Column="2" MinHeight="44" Padding="12,0" FontSize="14" VerticalContentAlignment="Center" SelectedIndex="1" AutomationProperties.Name="时间单位">
+                        <ComboBoxItem Content="分钟"/><ComboBoxItem Content="小时"/>
+                    </ComboBox>
+                </Grid>
+                <TextBlock x:Name="ValidationText" Visibility="Collapsed" Margin="0,6,0,0" TextWrapping="Wrap" FontSize="12" Foreground="#B42318" AutomationProperties.LiveSetting="Assertive"/>
+                <Border Margin="0,14,0,0" Padding="12,10" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8">
+                    <TextBlock x:Name="PreviewText" HorizontalAlignment="Center" FontSize="14" FontWeight="SemiBold" Foreground="#334155"/>
+                </Border>
+
+                <Grid Margin="0,14,0,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition x:Name="BackGap" Width="0"/><ColumnDefinition x:Name="BackColumn" Width="0"/></Grid.ColumnDefinitions>
+                    <Button x:Name="SaveButton" Grid.Column="0" Content="开始计划" Style="{StaticResource PrimaryButton}"/>
+                    <Button x:Name="BackButton" Grid.Column="2" Content="返回" Style="{StaticResource OutlineButton}" Visibility="Collapsed"/>
+                </Grid>
+            </StackPanel>
+            </Border>
+
+            <StackPanel x:Name="ActiveView" Visibility="Collapsed" Margin="0,22,0,0">
+                <Border Padding="18" Background="White" BorderBrush="{StaticResource Border}" BorderThickness="1" CornerRadius="12">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse x:Name="ActiveDot" Width="8" Height="8" Fill="#16A34A" Margin="0,0,8,0"/>
+                        <TextBlock x:Name="ActiveStatus" Text="计划已生效" Focusable="True" FontSize="12" FontWeight="SemiBold" Foreground="#15803D" AutomationProperties.LiveSetting="Polite"/>
+                        </StackPanel>
+                        <TextBlock x:Name="CountdownText" Text="01:59:42" Margin="0,14,0,0" FontFamily="Consolas" FontSize="34" FontWeight="SemiBold" Foreground="{StaticResource TextMain}"/>
+                        <TextBlock x:Name="CountdownUnitText" Text="时 : 分 : 秒" Margin="2,1,0,0" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                        <TextBlock x:Name="TargetTimeText" Margin="0,8,0,0" FontSize="14" Foreground="#344054"/>
+                        <TextBlock Text="重新打开仍可查看、修改或取消计划" Margin="0,6,0,0" FontSize="12" Foreground="{StaticResource TextMuted}"/>
+                    </StackPanel>
+                </Border>
+                <Border x:Name="ActiveAvailabilityPanel" Visibility="Collapsed" Margin="0,12,0,0" Padding="12" Background="#FFFBEB" BorderBrush="#FDE68A" BorderThickness="1" CornerRadius="8">
+                    <StackPanel>
+                        <TextBlock x:Name="ActiveAvailabilityText" TextWrapping="Wrap" FontSize="12" LineHeight="18" Foreground="#78350F"/>
+                        <Grid Margin="0,10,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Button x:Name="ActiveEnableButton" Grid.Column="0" Content="启用休眠" Style="{StaticResource PrimaryButton}"/>
+                            <Button x:Name="ActiveRecheckButton" Grid.Column="2" Content="重新检测" Style="{StaticResource OutlineButton}"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+                <Grid Margin="0,14,0,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Button x:Name="ModifyButton" Grid.Column="0" Content="修改时间" Style="{StaticResource OutlineButton}" BorderBrush="#93C5FD" Foreground="#1D4ED8"/>
+                    <Button x:Name="CancelPlanButton" Grid.Column="2" Content="取消计划" Style="{StaticResource DangerButton}"/>
+                </Grid>
+            </StackPanel>
+
+            <StackPanel x:Name="HistoryView" Visibility="Collapsed" Margin="0,22,0,0">
+                <Border x:Name="HistoryCard" Padding="18" Background="White" BorderBrush="{StaticResource Border}" BorderThickness="1" CornerRadius="12">
+                    <StackPanel>
+                        <TextBlock x:Name="HistoryStatus" Focusable="True" FontSize="12" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite"/>
+                        <TextBlock x:Name="HistoryTitle" Margin="0,10,0,0" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource TextMain}"/>
+                        <TextBlock x:Name="HistoryBody" Margin="0,7,0,0" TextWrapping="Wrap" FontSize="13" LineHeight="20" Foreground="{StaticResource TextMuted}"/>
+                    </StackPanel>
+                </Border>
+                <Grid Margin="0,14,0,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="128"/></Grid.ColumnDefinitions>
+                    <Button x:Name="NewPlanButton" Grid.Column="0" Content="设置新计划" Style="{StaticResource PrimaryButton}"/>
+                    <Button x:Name="ClearRecordButton" Grid.Column="2" Content="清除记录" Style="{StaticResource OutlineButton}"/>
+                </Grid>
+            </StackPanel>
+
+            <StackPanel x:Name="ConditionsExpander" Margin="0,12,0,0">
+                <Button x:Name="ConditionsToggle" Content="ⓘ  使用限制" HorizontalAlignment="Left" Padding="0" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextMuted}" FontSize="12" Cursor="Hand" AutomationProperties.Name="使用限制，已折叠"/>
+                <Border x:Name="ConditionsPanel" Visibility="Collapsed" Margin="0,8,0,0" Padding="12,10" Background="#F2F4F7" CornerRadius="8">
+                    <TextBlock TextWrapping="Wrap" FontSize="12" LineHeight="18" Foreground="{StaticResource TextMuted}"
+                               Text="关闭程序或锁屏后，计划仍由 Windows 执行；重新打开本程序可查看计划状态。关机或注销时不会执行；睡眠中能否按时唤醒取决于 Windows 电源设置。错过后不会立即补执行。"/>
+                </Border>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+    </ScrollViewer>
+        <Border x:Name="Toast" Visibility="Collapsed" Opacity="0" IsHitTestVisible="False" VerticalAlignment="Top" HorizontalAlignment="Center" MaxWidth="390" Margin="12,12,12,0" Padding="14,10" Background="#F0FDF4" BorderBrush="#BBF7D0" BorderThickness="1" CornerRadius="9" Panel.ZIndex="20" AutomationProperties.LiveSetting="Assertive">
+            <Border.Effect><DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.18"/></Border.Effect>
+            <TextBlock x:Name="ToastText" HorizontalAlignment="Center" FontSize="12" FontWeight="SemiBold" Foreground="#166534" TextWrapping="Wrap"/>
+        </Border>
+    </Grid>
+</Window>

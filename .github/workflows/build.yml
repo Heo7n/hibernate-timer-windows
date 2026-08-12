@@ -13,22 +13,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate PowerShell syntax
-        shell: powershell
-        run: |
-          $tokens = $null
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path $PWD 'src\HibernateTimer.ps1'),
-            [ref]$tokens,
-            [ref]$errors
-          ) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.Message }
-            exit 1
-          }
-
-      - name: Build portable executable
+      - name: Build native single-process executable
         shell: powershell
         run: .\build.ps1
 
@@ -36,4 +21,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: hibernate-timer-windows
-          path: dist/定时休眠.exe
+          path: dist/HibernateTimer-Windows-v1.1.0.exe
