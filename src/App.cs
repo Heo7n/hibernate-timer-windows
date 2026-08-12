@@ -8,8 +8,8 @@ using System.Windows;
 [assembly: AssemblyCompany("CodexTools")]
 [assembly: AssemblyProduct("定时休眠")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 
 namespace HibernateTimer
 {

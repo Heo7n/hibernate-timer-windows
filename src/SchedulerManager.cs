@@ -110,8 +110,15 @@ namespace HibernateTimer
         private string AccountToSid(string account)
         {
             if (String.IsNullOrWhiteSpace(account)) return null;
-            try { return new SecurityIdentifier(account).Value; }
-            catch { }
+            account = account.Trim();
+            // SecurityIdentifier also accepts short SDDL aliases such as "HO". A real Windows
+            // account named "Ho" would therefore be misread as the Hyper-V Administrators group.
+            // Only strings that actually look like SID values may take the direct parsing path.
+            if (account.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase))
+            {
+                try { return new SecurityIdentifier(account).Value; }
+                catch { return null; }
+            }
             try { return ((SecurityIdentifier)new NTAccount(account).Translate(typeof(SecurityIdentifier))).Value; }
             catch { return null; }
         }
@@ -124,7 +131,8 @@ namespace HibernateTimer
                 if (snapshot.ActionCount != 1 || snapshot.TriggerCount != 1) return false;
                 if (snapshot.ActionType != 0 || snapshot.TriggerType != 1) return false;
                 DateTime.Parse(snapshot.StartBoundary);
-                if (!String.Equals(AccountToSid(snapshot.PrincipalUserId), userSid, StringComparison.OrdinalIgnoreCase)) return false;
+                bool sameIdentityName = String.Equals((snapshot.PrincipalUserId ?? "").Trim(), identity.Name, StringComparison.OrdinalIgnoreCase);
+                if (!sameIdentityName && !String.Equals(AccountToSid(snapshot.PrincipalUserId), userSid, StringComparison.OrdinalIgnoreCase)) return false;
                 string expected = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe"));
                 string actual = Path.GetFullPath(snapshot.ActionPath);
                 if (!String.Equals(expected, actual, StringComparison.OrdinalIgnoreCase)) return false;
