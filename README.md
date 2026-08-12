@@ -16,7 +16,7 @@
 ## 下载与使用
 
 前往 [Releases](https://github.com/Heo7n/hibernate-timer-windows/releases) 下载最新的
-`HibernateTimer-Windows-v1.1.0.exe`，复制到任意目录后双击运行。
+`HibernateTimer-Windows-v1.1.1.exe`，复制到任意目录后双击运行。
 
 支持 Windows 10/11。创建普通休眠计划不需要管理员权限；只有启用系统休眠功能时，Windows 才会请求管理员许可。
 
@@ -41,7 +41,7 @@
 .\build.ps1
 ```
 
-生成文件位于 `dist\HibernateTimer-Windows-v1.1.0.exe`。
+生成文件位于 `dist\HibernateTimer-Windows-v1.1.1.exe`。
 
 项目使用 Windows 10/11 自带的 .NET Framework WPF 和 C# 编译器，不需要下载第三方依赖。生成物是真正的原生单进程启动流程，不会解包或启动 PowerShell 子进程。
 
