@@ -172,7 +172,7 @@ namespace HibernateTimer
                     Kind = PlanKind.DuplicateRisk,
                     Snapshot = current,
                     Target = nearest,
-                    AnyExecuting = IsExecuting(current) || IsExecuting(legacy)
+                    AnyExecuting = IsInFlight(current) || IsInFlight(legacy)
                 };
             }
             TaskSnapshot snapshot = current ?? legacy;
@@ -181,14 +181,16 @@ namespace HibernateTimer
             DateTime parsed;
             if (DateTime.TryParse(snapshot.StartBoundary, out parsed)) start = parsed;
             DateTime? target = snapshot.NextRunTime.Year > 2000 ? snapshot.NextRunTime : start;
-            if (snapshot.State == "Disabled") return new PlanState { Kind = PlanKind.Disabled, Snapshot = snapshot, Target = target };
-            if (snapshot.NextRunTime.Year > 2000 && snapshot.NextRunTime > DateTime.Now)
-                return new PlanState { Kind = PlanKind.Active, Snapshot = snapshot, Target = snapshot.NextRunTime };
+            if (snapshot.State == "Unknown") throw new InvalidOperationException("Task state unavailable");
             if (snapshot.State == "Running" || snapshot.State == "Queued")
                 return new PlanState { Kind = PlanKind.Executing, Snapshot = snapshot, Target = target };
+            if (snapshot.State == "Disabled") return new PlanState { Kind = PlanKind.Disabled, Snapshot = snapshot, Target = target };
             bool belongsToCurrentPlan = start.HasValue && snapshot.LastRunTime.Year > 2000 &&
-                snapshot.LastRunTime >= start.Value.AddSeconds(-5) && snapshot.LastRunTime <= DateTime.Now.AddSeconds(5);
+                snapshot.LastRunTime >= start.Value.AddSeconds(-5);
             if (belongsToCurrentPlan)
+            {
+                if (IsPendingResult(snapshot.LastTaskResult))
+                    return new PlanState { Kind = PlanKind.AwaitingResult, Snapshot = snapshot, Target = target };
                 return new PlanState
                 {
                     Kind = snapshot.LastTaskResult == 0 ? PlanKind.Completed : PlanKind.Failed,
@@ -196,14 +198,33 @@ namespace HibernateTimer
                     LastRun = snapshot.LastRunTime,
                     Result = snapshot.LastTaskResult
                 };
-            if (snapshot.NumberOfMissedRuns > 0 || (start.HasValue && start.Value < DateTime.Now))
+            }
+            if (snapshot.NextRunTime.Year > 2000 && snapshot.NextRunTime > DateTime.Now)
+                return new PlanState { Kind = PlanKind.Active, Snapshot = snapshot, Target = snapshot.NextRunTime };
+            if (snapshot.NumberOfMissedRuns > 0)
                 return new PlanState { Kind = PlanKind.Missed, Snapshot = snapshot };
+            // Without an explicit missed-run report, elapsed wall-clock time is not proof of a
+            // miss: Scheduler state publication can lag, and the system clock can jump forward.
+            if (start.HasValue && start.Value <= DateTime.Now)
+                return new PlanState { Kind = PlanKind.Awaiting, Snapshot = snapshot, Target = target };
             return new PlanState { Kind = PlanKind.Expired, Snapshot = snapshot };
         }
 
-        private static bool IsExecuting(TaskSnapshot snapshot)
+        private static bool IsPendingResult(int result)
         {
-            return snapshot != null && (snapshot.State == "Running" || snapshot.State == "Queued");
+            // SCHED_S_TASK_RUNNING and SCHED_S_TASK_QUEUED can briefly remain in LastTaskResult
+            // after the registered task itself has switched back to Ready.
+            return result == 0x00041301 || result == 0x00041325;
+        }
+
+        private static bool IsInFlight(TaskSnapshot snapshot)
+        {
+            if (snapshot == null) return false;
+            if (snapshot.State == "Running" || snapshot.State == "Queued") return true;
+            DateTime start;
+            return IsPendingResult(snapshot.LastTaskResult) && DateTime.TryParse(snapshot.StartBoundary, out start) &&
+                snapshot.LastRunTime.Year > 2000 && snapshot.LastRunTime >= start.AddSeconds(-5) &&
+                snapshot.LastRunTime <= DateTime.Now.AddSeconds(5);
         }
 
         private static DateTime? GetTarget(TaskSnapshot snapshot)
@@ -216,10 +237,32 @@ namespace HibernateTimer
 
         public RegistrationResult RegisterPlan(double minutes)
         {
+            PlanState before = GetPlanState();
+            EnsurePlanMayBeChanged(before);
             DateTime target = DateTime.Now.AddMinutes(minutes);
             TaskSnapshot existing = GetTaskSnapshot(taskName);
             if (existing != null && !IsOwned(existing, false)) throw new InvalidOperationException("Task ownership conflict");
             TaskSnapshot legacy = GetOwnedLegacySnapshot();
+            bool legacyRemoved = false;
+            if (legacy != null && legacy.Name != taskName)
+            {
+                // Remove the legacy definition before creating the SID-scoped task. This ordering
+                // is crash-consistent: interruption can temporarily leave no plan, but never two.
+                TaskSnapshot latestLegacy = GetOwnedLegacySnapshot();
+                DateTime? legacyTarget = GetTarget(latestLegacy);
+                EnsureSnapshotMayBeReplaced(latestLegacy);
+                try { Folder.DeleteTask(legacy.Name, 0); }
+                catch (Exception exception) { if (!IsTaskNotFound(exception)) ResetConnection(); }
+                TaskSnapshot remainingLegacy = GetTaskSnapshot(legacy.Name);
+                if (remainingLegacy != null)
+                {
+                    if (!IsOwned(remainingLegacy, true)) throw new InvalidOperationException("Legacy task ownership conflict");
+                    throw new InvalidOperationException("Legacy task cleanup failed");
+                }
+                legacyRemoved = true;
+                if (!legacyTarget.HasValue || legacyTarget.Value <= DateTime.Now.AddMinutes(1))
+                    throw new InvalidOperationException("Plan is too close to execution to change safely");
+            }
             dynamic folder = Folder;
             dynamic definition = Service.NewTask(0);
             definition.RegistrationInfo.Description = taskDescription;
@@ -242,6 +285,9 @@ namespace HibernateTimer
             dynamic action = definition.Actions.Create(0);
             action.Path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe");
             action.Arguments = "/h";
+            // Reconcile again immediately before the irreversible create-or-update call. The edit
+            // screen can remain open while the old trigger approaches its start time.
+            EnsurePlanMayBeChanged(GetPlanState());
             Exception registrationError = null;
             try
             {
@@ -266,42 +312,42 @@ namespace HibernateTimer
                 // registration exception into a definite failure. A failed reconciliation remains uncertain.
                 if (verificationError == null)
                 {
+                    if (verify == null && legacyRemoved && !String.IsNullOrWhiteSpace(legacy.Xml))
+                    {
+                        try { Folder.RegisterTask(legacy.Name, legacy.Xml, 6, null, null, 3, null); }
+                        catch { ResetConnection(); }
+                    }
                     if (registrationError != null) throw registrationError;
                     throw new InvalidOperationException("Task registration could not be verified");
                 }
                 return new RegistrationResult { Target = target, Status = RegistrationStatus.Uncertain };
             }
-
-            bool legacyCleanupFailed = false;
-            if (legacy != null && legacy.Name != taskName)
-            {
-                try { Folder.DeleteTask(legacy.Name, 0); }
-                catch (Exception exception) { if (!IsTaskNotFound(exception)) ResetConnection(); }
-                try { legacyCleanupFailed = GetTaskSnapshot(legacy.Name) != null; }
-                catch { legacyCleanupFailed = true; }
-            }
-            if (legacyCleanupFailed)
-            {
-                bool restored;
-                if (existing != null && !String.IsNullOrWhiteSpace(existing.Xml))
-                {
-                    try { Folder.RegisterTask(taskName, existing.Xml, 6, null, null, 3, null); }
-                    catch { ResetConnection(); }
-                    TaskSnapshot restoredSnapshot = GetTaskSnapshot(taskName);
-                    restored = restoredSnapshot != null && IsOwned(restoredSnapshot, false) &&
-                        String.Equals(restoredSnapshot.StartBoundary, existing.StartBoundary, StringComparison.OrdinalIgnoreCase);
-                }
-                else
-                {
-                    try { Folder.DeleteTask(taskName, 0); }
-                    catch { ResetConnection(); }
-                    restored = GetTaskSnapshot(taskName) == null;
-                }
-                if (!restored || existing != null)
-                    return new RegistrationResult { Target = verify.NextRunTime, Status = RegistrationStatus.DuplicateRisk, LegacyCleanupFailed = true };
-                return new RegistrationResult { Target = verify.NextRunTime, Status = RegistrationStatus.RolledBack, LegacyCleanupFailed = true };
-            }
             return new RegistrationResult { Target = verify.NextRunTime, Status = RegistrationStatus.Verified };
+        }
+
+        private static void EnsurePlanMayBeChanged(PlanState state)
+        {
+            if (state.Kind == PlanKind.Awaiting || state.Kind == PlanKind.AwaitingResult ||
+                state.Kind == PlanKind.Executing || state.Kind == PlanKind.DuplicateRisk)
+                throw new InvalidOperationException("Plan can no longer be changed safely");
+            if (state.Kind == PlanKind.Active && state.Target.HasValue &&
+                state.Target.Value <= DateTime.Now.AddMinutes(1))
+                throw new InvalidOperationException("Plan is too close to execution to change safely");
+        }
+
+        private static void EnsureSnapshotMayBeReplaced(TaskSnapshot snapshot)
+        {
+            if (snapshot == null) return;
+            if (snapshot.State == "Unknown" || IsInFlight(snapshot))
+                throw new InvalidOperationException("Plan can no longer be changed safely");
+            DateTime? target = GetTarget(snapshot);
+            if (!target.HasValue || target.Value <= DateTime.Now.AddMinutes(1))
+                throw new InvalidOperationException("Plan is too close to execution to change safely");
+            DateTime start;
+            bool belongsToCurrentPlan = DateTime.TryParse(snapshot.StartBoundary, out start) &&
+                snapshot.LastRunTime.Year > 2000 && snapshot.LastRunTime >= start.AddSeconds(-5);
+            if (belongsToCurrentPlan || snapshot.NumberOfMissedRuns > 0)
+                throw new InvalidOperationException("Plan can no longer be changed safely");
         }
 
         private bool ValidVerification(TaskSnapshot snapshot, DateTime target, string registrationSource)
@@ -314,7 +360,21 @@ namespace HibernateTimer
                 snapshot.NextRunTime.Year > 2000 && Math.Abs((snapshot.NextRunTime - target).TotalSeconds) <= 5;
         }
 
-        public RemovalResult RemoveOwnedPlan()
+        private static bool CanCancelSnapshot(TaskSnapshot snapshot, bool allowTerminal)
+        {
+            if (snapshot == null || snapshot.State == "Unknown" || IsInFlight(snapshot)) return false;
+            if (allowTerminal) return true;
+            if (snapshot.State == "Disabled") return true;
+            DateTime start;
+            bool hasStart = DateTime.TryParse(snapshot.StartBoundary, out start);
+            bool belongsToCurrentPlan = hasStart && snapshot.LastRunTime.Year > 2000 &&
+                snapshot.LastRunTime >= start.AddSeconds(-5);
+            if (belongsToCurrentPlan || snapshot.NumberOfMissedRuns > 0) return false;
+            if (snapshot.NextRunTime.Year > 2000 && snapshot.NextRunTime > DateTime.Now) return true;
+            return hasStart && start <= DateTime.Now;
+        }
+
+        public RemovalResult RemoveOwnedPlan(bool cancellableOnly, bool allowTerminal)
         {
             var names = new List<string>();
             TaskSnapshot current = GetTaskSnapshot(taskName);
@@ -335,6 +395,7 @@ namespace HibernateTimer
                 catch { result.Failed.Add(name); continue; }
                 if (latest == null) { result.Removed++; continue; }
                 if (!IsOwned(latest, legacyName)) { result.Conflicts.Add(name); continue; }
+                if (cancellableOnly && !CanCancelSnapshot(latest, allowTerminal)) { result.Blocked.Add(name); continue; }
                 try { Folder.DeleteTask(name, 0); }
                 catch (Exception exception) { if (!IsTaskNotFound(exception)) ResetConnection(); }
                 try

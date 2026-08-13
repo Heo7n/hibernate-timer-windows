@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 namespace HibernateTimer
 {
     internal enum CapabilityKind { Available, Disabled, Unsupported, Unknown, PlanError }
-    internal enum PlanKind { None, Active, Executing, Disabled, Completed, Failed, Missed, Expired, DuplicateRisk }
+    internal enum PlanKind { None, Active, Awaiting, AwaitingResult, Executing, Disabled, Completed, Failed, Missed, Expired, DuplicateRisk }
     internal enum RegistrationStatus { Verified, Uncertain, RolledBack, DuplicateRisk }
 
     internal sealed class HibernateCapability
@@ -51,7 +51,6 @@ namespace HibernateTimer
     {
         public DateTime Target;
         public RegistrationStatus Status;
-        public bool LegacyCleanupFailed;
     }
 
     internal sealed class RemovalResult
@@ -59,6 +58,7 @@ namespace HibernateTimer
         public int Removed;
         public readonly List<string> Failed = new List<string>();
         public readonly List<string> Conflicts = new List<string>();
+        public readonly List<string> Blocked = new List<string>();
     }
 
     internal static class PowerCapabilities

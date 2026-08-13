@@ -9,14 +9,16 @@
 - 倒计时精确显示到秒
 - 关闭程序或锁屏后，计划仍由 Windows 任务计划程序执行
 - 重新打开程序后，自动读回已有计划，可修改或取消
+- 休眠恢复或重新切回窗口后自动核对执行结果，不会长期停在“正在处理”
 - 识别已错过、已停用、执行中和执行失败等状态
+- Windows 响应较慢时会停止重复写入并允许安全关闭，避免界面长时间卡住
 - 自动检测 Windows 休眠能力，并可引导启用休眠
 - 单文件、单进程 EXE，无需安装或下载额外运行库
 
 ## 下载与使用
 
 前往 [Releases](https://github.com/Heo7n/hibernate-timer-windows/releases) 下载最新的
-`HibernateTimer-Windows-v1.1.1.exe`，复制到任意目录后双击运行。
+`HibernateTimer-Windows-v1.1.2.exe`，复制到任意目录后双击运行。
 
 支持 Windows 10/11。创建普通休眠计划不需要管理员权限；只有启用系统休眠功能时，Windows 才会请求管理员许可。
 
@@ -41,7 +43,7 @@
 .\build.ps1
 ```
 
-生成文件位于 `dist\HibernateTimer-Windows-v1.1.1.exe`。
+生成文件位于 `dist\HibernateTimer-Windows-v1.1.2.exe`。
 
 项目使用 Windows 10/11 自带的 .NET Framework WPF 和 C# 编译器，不需要下载第三方依赖。生成物是真正的原生单进程启动流程，不会解包或启动 PowerShell 子进程。
 

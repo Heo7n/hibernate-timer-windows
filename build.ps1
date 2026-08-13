@@ -4,7 +4,7 @@ $root = $PSScriptRoot
 $sourceDirectory = Join-Path $root 'src'
 $assetDirectory = Join-Path $root 'assets'
 $outputDirectory = Join-Path $root 'dist'
-$outputFile = Join-Path $outputDirectory 'HibernateTimer-Windows-v1.1.1.exe'
+$outputFile = Join-Path $outputDirectory 'HibernateTimer-Windows-v1.1.2.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 if (-not (Test-Path -LiteralPath $compiler)) {

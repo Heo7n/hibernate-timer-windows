@@ -14,6 +14,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace HibernateTimer
 {
@@ -28,14 +29,26 @@ namespace HibernateTimer
         private bool suppressInputEvents;
         private bool editDirty;
         private bool isBusy;
-        private bool countdownRefreshPending;
+        private bool stateLoaded;
+        private bool isClosed;
+        private bool deferredStateRefresh;
+        private bool deferredForceAvailability;
         private int refreshGeneration;
+        private PlanKind currentPlanKind = PlanKind.None;
+        private bool currentAnyExecuting;
+        private DateTime processingObservedAt = DateTime.MinValue;
+        private DateTime lastStateReadStartedAt = DateTime.MinValue;
         private string mode = "Loading";
         private Window templateScope;
+        private Task<bool> automaticRefreshTask;
+        private Task<PlanState> schedulerStateReadTask;
+        private Task<PlanState> abandonedStateReadTask;
+        private Task pendingWriteTask;
+        private readonly DispatcherTimer resumeRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) };
 
         private TextBlock HeaderHint, UnavailableTitle, UnavailableBody, EditorTitle, EditorSubtitle, CurrentPlanText,
             ValidationText, PreviewText, ActiveStatus, CountdownText, CountdownUnitText, TargetTimeText,
-            ActiveAvailabilityText, HistoryStatus, HistoryTitle, HistoryBody, ToastText;
+            ActiveHelpText, ActiveAvailabilityText, HistoryStatus, HistoryTitle, HistoryBody, HistoryNote, ToastText;
         private FrameworkElement UnavailableView, EditorView, ActiveView, HistoryView, ConditionsExpander,
             ConditionsPanel, Toast, ActiveAvailabilityPanel;
         private Button EnableHibernateButton, RecheckButton, SaveButton, BackButton, ModifyButton,
@@ -105,13 +118,14 @@ namespace HibernateTimer
             ActiveView = W<FrameworkElement>("ActiveView"); ActiveStatus = W<TextBlock>("ActiveStatus");
             ActiveDot = W<Ellipse>("ActiveDot"); CountdownText = W<TextBlock>("CountdownText");
             CountdownUnitText = W<TextBlock>("CountdownUnitText"); TargetTimeText = W<TextBlock>("TargetTimeText");
+            ActiveHelpText = W<TextBlock>("ActiveHelpText");
             ActiveAvailabilityPanel = W<FrameworkElement>("ActiveAvailabilityPanel");
             ActiveAvailabilityText = W<TextBlock>("ActiveAvailabilityText");
             ActiveEnableButton = W<Button>("ActiveEnableButton"); ActiveRecheckButton = W<Button>("ActiveRecheckButton");
             ModifyButton = W<Button>("ModifyButton"); CancelPlanButton = W<Button>("CancelPlanButton");
             HistoryView = W<FrameworkElement>("HistoryView"); HistoryCard = W<Border>("HistoryCard");
             HistoryStatus = W<TextBlock>("HistoryStatus"); HistoryTitle = W<TextBlock>("HistoryTitle");
-            HistoryBody = W<TextBlock>("HistoryBody"); NewPlanButton = W<Button>("NewPlanButton");
+            HistoryBody = W<TextBlock>("HistoryBody"); HistoryNote = W<TextBlock>("HistoryNote"); NewPlanButton = W<Button>("NewPlanButton");
             ClearRecordButton = W<Button>("ClearRecordButton"); Toast = W<FrameworkElement>("Toast");
             ToastText = W<TextBlock>("ToastText"); ConditionsExpander = W<FrameworkElement>("ConditionsExpander");
             ConditionsToggle = W<Button>("ConditionsToggle"); ConditionsPanel = W<FrameworkElement>("ConditionsPanel");
@@ -133,7 +147,14 @@ namespace HibernateTimer
                 if (text == null || !System.Text.RegularExpressions.Regex.IsMatch(text, "^[0-9.,]+$")) e.CancelCommand();
             });
             SaveButton.Click += async delegate { await SavePlanAsync(); };
-            ModifyButton.Click += delegate { if (!isBusy) ShowEditor(true); };
+            ModifyButton.Click += async delegate
+            {
+                if (isBusy) return;
+                if (currentPlanKind == PlanKind.Awaiting || currentPlanKind == PlanKind.AwaitingResult || currentPlanKind == PlanKind.Executing ||
+                    (currentPlanKind == PlanKind.DuplicateRisk && currentAnyExecuting))
+                    await RefreshStateAsync(false);
+                else ShowEditor(true);
+            };
             BackButton.Click += async delegate { if (!isBusy) await RefreshStateAsync(false); };
             NewPlanButton.Click += async delegate
             {
@@ -160,10 +181,18 @@ namespace HibernateTimer
             PreviewKeyDown += OnPreviewKeyDown;
             countdownTimer.Tick += delegate { if (mode == "Active") UpdateActiveCountdown(); };
             toastTimer.Tick += delegate { toastTimer.Stop(); SetVisible(Toast, false); };
+            resumeRefreshTimer.Tick += delegate
+            {
+                resumeRefreshTimer.Stop();
+                if (stateLoaded && mode == "Active") RequestStateRefresh(true, false);
+            };
+            Activated += delegate { if (stateLoaded && mode == "Active") RequestStateRefresh(true, false); };
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
             ContentRendered += async delegate
             {
                 MaxHeight = Math.Max(360, Math.Min(760, SystemParameters.WorkArea.Height - 24));
                 await RefreshStateAsync(false);
+                stateLoaded = true;
                 countdownTimer.Start();
                 Activate();
             };
@@ -173,7 +202,28 @@ namespace HibernateTimer
                 e.Cancel = true;
                 ShowToast("Windows 正在完成当前操作，请稍候再关闭程序。", true);
             };
-            Closed += delegate { countdownTimer.Stop(); toastTimer.Stop(); };
+            Closed += delegate
+            {
+                isClosed = true;
+                SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                countdownTimer.Stop(); toastTimer.Stop(); resumeRefreshTimer.Stop();
+            };
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode != PowerModes.Resume || isClosed) return;
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (isClosed) return;
+                    processingObservedAt = DateTime.Now;
+                    resumeRefreshTimer.Stop();
+                    resumeRefreshTimer.Start();
+                }), DispatcherPriority.Background);
+            }
+            catch (InvalidOperationException) { }
         }
 
         private static Task<T> RunScheduler<T>(Func<SchedulerManager, T> operation)
@@ -235,6 +285,13 @@ namespace HibernateTimer
                 ShowToast(operation + "失败：Windows 没有授予所需权限。", true);
             else if (text.IndexOf("service", StringComparison.OrdinalIgnoreCase) >= 0 || text.Contains("服务") || text.Contains("0x80041315"))
                 ShowToast(operation + "失败：Windows 任务计划服务当前不可用。", true);
+            else if (text.IndexOf("too close to execution", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("can no longer be changed safely", StringComparison.OrdinalIgnoreCase) >= 0)
+                ShowToast("原计划已接近或到达执行时间，不能再安全修改。状态已重新核对。", true);
+            else if (text.IndexOf("timed out", StringComparison.OrdinalIgnoreCase) >= 0)
+                ShowToast(operation + "暂未完成：Windows 响应较慢，请稍后重试。", true);
+            else if (text.IndexOf("Task state unavailable", StringComparison.OrdinalIgnoreCase) >= 0)
+                ShowToast(operation + "暂未完成：Windows 计划状态暂时无法读取。", true);
             else
             {
                 text = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
@@ -290,7 +347,8 @@ namespace HibernateTimer
 
         private void ShowUnavailable()
         {
-            mode = "Unavailable"; SetVisible(UnavailableView, true); SetVisible(EditorView, false); SetVisible(ActiveView, false);
+            mode = "Unavailable"; currentPlanKind = PlanKind.None; currentAnyExecuting = false;
+            SetVisible(UnavailableView, true); SetVisible(EditorView, false); SetVisible(ActiveView, false);
             SetVisible(HistoryView, false); SetVisible(ConditionsExpander, false); HeaderHint.Text = "Windows 休眠功能需要先准备好";
             if (availability.Kind == CapabilityKind.PlanError)
             { HeaderHint.Text = "Windows 计划状态暂时无法读取"; UnavailableTitle.Text = "暂时无法读取休眠计划"; UnavailableBody.Text = availability.Message; SetVisible(EnableHibernateButton, false); }
@@ -305,7 +363,7 @@ namespace HibernateTimer
 
         private void ShowEditor(bool editing)
         {
-            mode = editing ? "Edit" : "New"; editingExisting = editing;
+            mode = editing ? "Edit" : "New"; currentPlanKind = PlanKind.None; currentAnyExecuting = false; editingExisting = editing;
             SetVisible(UnavailableView, false); SetVisible(EditorView, true); SetVisible(ActiveView, false); SetVisible(HistoryView, false); SetVisible(ConditionsExpander, true);
             HeaderHint.Text = editing ? "修改后会从现在重新计时" : "设置成功后可关闭程序，计划仍会执行";
             EditorTitle.Text = editing ? "修改休眠时间" : "多久后休眠？";
@@ -327,70 +385,163 @@ namespace HibernateTimer
 
         private void UpdateActiveCountdown()
         {
-            if (!targetTime.HasValue || ActiveStatus.Text == "正在执行" || ActiveStatus.Text == "计划已停用") return;
+            if (currentPlanKind == PlanKind.Awaiting || currentPlanKind == PlanKind.AwaitingResult || currentPlanKind == PlanKind.Executing)
+            {
+                double observedSeconds = (DateTime.Now - processingObservedAt).TotalSeconds;
+                if (observedSeconds >= 30)
+                {
+                    ActiveStatus.Text = "等待状态更新";
+                    CountdownText.Text = "仍在等待 Windows 更新结果";
+                    TargetTimeText.Text = "程序会继续自动检查，不会据此判断成功或失败";
+                }
+                double interval = observedSeconds < 30 ? 2 : observedSeconds < 300 ? 10 : 30;
+                if ((DateTime.Now - lastStateReadStartedAt).TotalSeconds >= interval) RefreshAfterCountdown(false);
+                return;
+            }
+            if (currentPlanKind == PlanKind.DuplicateRisk)
+            {
+                if (currentAnyExecuting && (DateTime.Now - lastStateReadStartedAt).TotalSeconds >= 10) RefreshAfterCountdown(false);
+                return;
+            }
+            if (currentPlanKind != PlanKind.Active || !targetTime.HasValue) return;
             if (targetTime.Value <= DateTime.Now)
             {
-                CountdownText.FontFamily = new FontFamily("Microsoft YaHei UI"); CountdownText.FontSize = 22;
-                CountdownText.Text = "正在执行休眠…"; SetVisible(CountdownUnitText, false);
-                if ((DateTime.Now - targetTime.Value).TotalSeconds >= 5) RefreshAfterCountdown();
+                currentPlanKind = PlanKind.Awaiting;
+                processingObservedAt = DateTime.Now;
+                ShowProcessing(false);
+                RefreshAfterCountdown(true);
                 return;
             }
             TimeSpan left = targetTime.Value - DateTime.Now;
             CountdownText.FontFamily = new FontFamily("Consolas"); CountdownText.FontSize = 34; CountdownText.Text = FormatCountdown(left);
             CountdownUnitText.Text = left.TotalSeconds >= 86400 ? "天 · 时 : 分 : 秒" : left.TotalSeconds >= 3600 ? "时 : 分 : 秒" : "分 : 秒";
             SetVisible(CountdownUnitText, true); TargetTimeText.Text = FormatTarget(targetTime.Value) + " 进入休眠";
+            bool canModifySafely = left.TotalSeconds > 60;
+            ModifyButton.IsEnabled = canModifySafely;
+            ActiveHelpText.Text = canModifySafely ? "重新打开仍可查看、修改或取消计划" : "计划即将执行；为避免与 Windows 同时操作，已停止修改";
         }
 
-        private async void RefreshAfterCountdown()
+        private void RequestStateRefresh(bool immediate, bool forceAvailability)
         {
-            if (countdownRefreshPending || isBusy) return;
-            countdownRefreshPending = true;
-            try { await RefreshStateAsync(false); }
-            finally { countdownRefreshPending = false; }
+            if (isBusy)
+            {
+                deferredStateRefresh = true;
+                deferredForceAvailability |= forceAvailability;
+                return;
+            }
+            RefreshAfterCountdown(immediate, forceAvailability);
+        }
+
+        private void RunDeferredRefreshIfNeeded()
+        {
+            if (!deferredStateRefresh || isBusy || isClosed) return;
+            bool force = deferredForceAvailability;
+            deferredStateRefresh = deferredForceAvailability = false;
+            RefreshAfterCountdown(true, force);
+        }
+
+        private async void RefreshAfterCountdown(bool immediate, bool forceAvailability = false)
+        {
+            if (isBusy) { deferredStateRefresh = true; deferredForceAvailability |= forceAvailability; return; }
+            if (automaticRefreshTask != null && !automaticRefreshTask.IsCompleted &&
+                (!immediate || (DateTime.Now - lastStateReadStartedAt).TotalSeconds < 8)) return;
+            if (!immediate && (DateTime.Now - lastStateReadStartedAt).TotalSeconds < 1) return;
+            automaticRefreshTask = RefreshStateAsync(forceAvailability);
+            await automaticRefreshTask;
+        }
+
+        private void ShowProcessing(bool commandStarted)
+        {
+            ActiveDot.Fill = BrushFrom("#2563EB");
+            ActiveStatus.Text = "正在确认结果";
+            ActiveStatus.Foreground = BrushFrom("#1D4ED8");
+            CountdownText.FontFamily = new FontFamily("Microsoft YaHei UI"); CountdownText.FontSize = 22;
+            bool longWait = commandStarted && (DateTime.Now - processingObservedAt).TotalSeconds >= 30;
+            CountdownText.Text = longWait ? "仍在等待 Windows 更新结果" : commandStarted ? "Windows 正在处理休眠请求…" : "等待 Windows 更新状态…";
+            SetVisible(CountdownUnitText, false);
+            TargetTimeText.Text = longWait
+                ? "程序会继续自动检查，不会据此判断成功或失败"
+                : commandStarted
+                ? "计划已启动；恢复后会自动更新结果"
+                : "计划已到时间，正在确认是否已启动";
+            ActiveHelpText.Text = "状态会自动更新，也可关闭程序稍后查看";
+            ModifyButton.Content = "刷新状态"; ModifyButton.IsEnabled = true;
+            CancelPlanButton.Content = "取消计划"; CancelPlanButton.IsEnabled = !commandStarted;
+        }
+
+        private bool CanModifyCurrentPlan()
+        {
+            if (mode != "Active" || currentPlanKind == PlanKind.Awaiting || currentPlanKind == PlanKind.AwaitingResult ||
+                currentPlanKind == PlanKind.Executing || currentPlanKind == PlanKind.DuplicateRisk) return false;
+            return !targetTime.HasValue || (targetTime.Value - DateTime.Now).TotalSeconds > 60;
         }
 
         private void ShowActive(PlanState state)
         {
-            mode = "Active"; editingExisting = false; targetTime = state.Target;
+            bool focusStatus = mode != "Active" || currentPlanKind != state.Kind;
+            PlanKind previousKind = currentPlanKind;
+            mode = "Active"; currentPlanKind = state.Kind; currentAnyExecuting = state.AnyExecuting;
+            editingExisting = false; targetTime = state.Target;
+            if ((state.Kind == PlanKind.Awaiting || state.Kind == PlanKind.AwaitingResult || state.Kind == PlanKind.Executing) && previousKind != state.Kind)
+                processingObservedAt = DateTime.Now;
             SetVisible(UnavailableView, false); SetVisible(EditorView, false); SetVisible(ActiveView, true); SetVisible(HistoryView, false);
             SetVisible(ConditionsExpander, true); SetVisible(ActiveAvailabilityPanel, false);
             HeaderHint.Text = "计划已保存到 Windows；关闭程序后仍会执行";
             if (state.Kind == PlanKind.DuplicateRisk)
             {
                 ActiveDot.Fill = BrushFrom("#DC2626"); ActiveStatus.Text = "发现两个休眠计划"; ActiveStatus.Foreground = BrushFrom("#B42318");
-                CountdownText.FontFamily = new FontFamily("Microsoft YaHei UI"); CountdownText.FontSize = 22; CountdownText.Text = "请立即处理";
+                CountdownText.FontFamily = new FontFamily("Microsoft YaHei UI"); CountdownText.FontSize = 22;
+                CountdownText.Text = state.AnyExecuting ? "等待 Windows 更新状态…" : "请取消后重新设置";
                 SetVisible(CountdownUnitText, false); TargetTimeText.Text = state.AnyExecuting
-                    ? "Windows 已开始执行其中一个计划，取消可能来不及"
+                    ? "Windows 已开始处理其中一个计划，正在等待状态更新"
                     : "Windows 中同时存在新旧计划，可能导致两次休眠";
-                HeaderHint.Text = "检测到重复计划，请取消后重新设置"; ModifyButton.IsEnabled = false;
+                HeaderHint.Text = state.AnyExecuting ? "检测到重复计划；当前正在等待 Windows 更新" : "检测到重复计划，请取消后重新设置";
+                ActiveHelpText.Text = state.AnyExecuting ? "状态会自动更新，也可关闭程序稍后查看" : "取消全部计划后，再设置一个新的休眠时间";
+                ModifyButton.Content = state.AnyExecuting ? "刷新状态" : "修改时间"; ModifyButton.IsEnabled = state.AnyExecuting;
+                CancelPlanButton.Content = "取消全部计划"; CancelPlanButton.IsEnabled = !state.AnyExecuting;
+            }
+            else if (state.Kind == PlanKind.Awaiting)
+            {
+                HeaderHint.Text = "计划已到时间，正在从 Windows 获取结果";
+                ShowProcessing(false);
+            }
+            else if (state.Kind == PlanKind.AwaitingResult)
+            {
+                HeaderHint.Text = "计划已启动，正在等待 Windows 更新结果";
+                ShowProcessing(true);
             }
             else if (state.Kind == PlanKind.Executing)
             {
-                ActiveDot.Fill = BrushFrom("#2563EB"); ActiveStatus.Text = "正在执行"; ActiveStatus.Foreground = BrushFrom("#1D4ED8");
-                CountdownText.FontFamily = new FontFamily("Microsoft YaHei UI"); CountdownText.FontSize = 22; CountdownText.Text = "正在执行休眠…";
-                SetVisible(CountdownUnitText, false); TargetTimeText.Text = "此时取消可能已经来不及"; ModifyButton.IsEnabled = false;
+                HeaderHint.Text = "计划已启动，正在等待 Windows 更新结果";
+                ShowProcessing(true);
             }
             else if (state.Kind == PlanKind.Disabled)
             {
                 ActiveDot.Fill = BrushFrom("#D97706"); ActiveStatus.Text = "计划已停用"; ActiveStatus.Foreground = BrushFrom("#B45309");
                 CountdownText.FontFamily = new FontFamily("Microsoft YaHei UI"); CountdownText.FontSize = 22; CountdownText.Text = "Windows 已停用计划";
-                SetVisible(CountdownUnitText, false); TargetTimeText.Text = targetTime.HasValue ? "原定：" + FormatTarget(targetTime.Value) : "原定时间无法读取"; ModifyButton.IsEnabled = true;
+                SetVisible(CountdownUnitText, false); TargetTimeText.Text = targetTime.HasValue ? "原定：" + FormatTarget(targetTime.Value) : "原定时间无法读取";
+                ActiveHelpText.Text = "可修改时间，或取消这项已停用的计划";
+                ModifyButton.Content = "修改时间"; ModifyButton.IsEnabled = true; CancelPlanButton.Content = "取消计划"; CancelPlanButton.IsEnabled = true;
             }
             else
             {
-                ActiveDot.Fill = BrushFrom("#16A34A"); ActiveStatus.Text = "计划已生效"; ActiveStatus.Foreground = BrushFrom("#15803D"); ModifyButton.IsEnabled = true; UpdateActiveCountdown();
+                ActiveDot.Fill = BrushFrom("#16A34A"); ActiveStatus.Text = "计划已生效"; ActiveStatus.Foreground = BrushFrom("#15803D");
+                ActiveHelpText.Text = "重新打开仍可查看、修改或取消计划";
+                ModifyButton.Content = "修改时间"; ModifyButton.IsEnabled = true; CancelPlanButton.Content = "取消计划"; CancelPlanButton.IsEnabled = true; UpdateActiveCountdown();
             }
-            Dispatcher.BeginInvoke(new Action(delegate { ActiveStatus.Focus(); }), DispatcherPriority.Background);
+            if (focusStatus) Dispatcher.BeginInvoke(new Action(delegate { ActiveStatus.Focus(); }), DispatcherPriority.Background);
         }
 
         private void ShowHistory(PlanState state)
         {
-            mode = "History"; SetVisible(UnavailableView, false); SetVisible(EditorView, false); SetVisible(ActiveView, false); SetVisible(HistoryView, true); SetVisible(ConditionsExpander, true);
+            mode = "History"; currentPlanKind = PlanKind.None; currentAnyExecuting = false;
+            SetVisible(UnavailableView, false); SetVisible(EditorView, false); SetVisible(ActiveView, false); SetVisible(HistoryView, true); SetVisible(ConditionsExpander, true);
             HeaderHint.Text = "再次打开仍可查看；可以清除记录或设置新计划";
+            SetVisible(HistoryNote, false);
             if (state.Kind == PlanKind.Completed)
-            { HistoryStatus.Text = "命令已运行"; HistoryStatus.Foreground = BrushFrom("#15803D"); HistoryCard.Background = BrushFrom("#F0FDF4"); HistoryCard.BorderBrush = BrushFrom("#BBF7D0"); HistoryTitle.Text = "Windows 已运行休眠命令"; HistoryBody.Text = "运行时间：" + state.LastRun.Value.ToString("MM月dd日 HH:mm"); }
+            { HistoryStatus.Text = "命令已正常结束"; HistoryStatus.Foreground = BrushFrom("#15803D"); HistoryCard.Background = BrushFrom("#F0FDF4"); HistoryCard.BorderBrush = BrushFrom("#BBF7D0"); HistoryTitle.Text = "Windows 记录显示休眠命令已正常结束"; HistoryBody.Text = "执行时间：" + state.LastRun.Value.ToString("MM月dd日 HH:mm"); HistoryNote.Text = "这表示命令正常结束；是否实际进入休眠，仍取决于电脑和系统设置。"; SetVisible(HistoryNote, true); }
             else if (state.Kind == PlanKind.Failed)
-            { HistoryStatus.Text = "未能执行"; HistoryStatus.Foreground = BrushFrom("#B42318"); HistoryCard.Background = BrushFrom("#FEF3F2"); HistoryCard.BorderBrush = BrushFrom("#FECDCA"); HistoryTitle.Text = "上次休眠没有成功"; HistoryBody.Text = "请确认休眠功能可用后重新设置。"; }
+            { HistoryStatus.Text = "执行未成功"; HistoryStatus.Foreground = BrushFrom("#B42318"); HistoryCard.Background = BrushFrom("#FEF3F2"); HistoryCard.BorderBrush = BrushFrom("#FECDCA"); HistoryTitle.Text = "休眠命令未正常结束"; HistoryBody.Text = "请确认休眠功能可用后重新设置。"; HistoryNote.Text = "Windows 返回代码：0x" + state.Result.ToString("X8"); SetVisible(HistoryNote, true); }
             else if (state.Kind == PlanKind.Missed)
             { HistoryStatus.Text = "计划已错过"; HistoryStatus.Foreground = BrushFrom("#B45309"); HistoryCard.Background = BrushFrom("#FFFBEB"); HistoryCard.BorderBrush = BrushFrom("#FDE68A"); HistoryTitle.Text = "上次计划没有按时执行"; HistoryBody.Text = "关机、注销或未能从睡眠唤醒都可能导致错过。"; }
             else
@@ -398,20 +549,107 @@ namespace HibernateTimer
             Dispatcher.BeginInvoke(new Action(delegate { HistoryStatus.Focus(); }), DispatcherPriority.Background);
         }
 
-        private async Task RefreshStateAsync(bool forceAvailability)
+        private static async Task<PlanState> WaitForStateRead(Task<PlanState> readTask)
         {
+            Task completed = await Task.WhenAny(readTask, Task.Delay(TimeSpan.FromSeconds(8)));
+            if (completed != readTask)
+                throw new TimeoutException("Windows task state query timed out");
+            return await readTask;
+        }
+
+        private void MarkStateReadTimedOut(Task<PlanState> readTask)
+        {
+            if (schedulerStateReadTask != readTask) return;
+            if (abandonedStateReadTask != null && !abandonedStateReadTask.IsCompleted)
+                throw new InvalidOperationException("Windows task state query is still unavailable");
+            abandonedStateReadTask = readTask;
+            schedulerStateReadTask = null;
+            var ignoredContinuation = readTask.ContinueWith(
+                delegate(Task<PlanState> task) { var ignored = task.Exception; },
+                TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        private async Task<PlanState> ReadPlanStateAsync(bool requireFresh)
+        {
+            Task<PlanState> readTask = schedulerStateReadTask;
+            try
+            {
+                if (requireFresh && readTask != null && !readTask.IsCompleted)
+                {
+                    await WaitForStateRead(readTask);
+                    readTask = null;
+                }
+                if (requireFresh || readTask == null || readTask.IsCompleted)
+                {
+                    readTask = RunScheduler(delegate(SchedulerManager manager) { return manager.GetPlanState(); });
+                    schedulerStateReadTask = readTask;
+                }
+                return await WaitForStateRead(readTask);
+            }
+            catch (TimeoutException)
+            {
+                MarkStateReadTimedOut(readTask);
+                throw;
+            }
+        }
+
+        private bool HasPendingWrite()
+        {
+            return pendingWriteTask != null && !pendingWriteTask.IsCompleted;
+        }
+
+        private async Task<bool> WaitForWriteAsync(Task writeTask)
+        {
+            pendingWriteTask = writeTask;
+            Task completed = await Task.WhenAny(writeTask, Task.Delay(TimeSpan.FromSeconds(8)));
+            if (completed == writeTask)
+            {
+                try { await writeTask; }
+                finally { if (pendingWriteTask == writeTask) pendingWriteTask = null; }
+                return true;
+            }
+            ObserveTimedOutWrite(writeTask);
+            return false;
+        }
+
+        private async void ObserveTimedOutWrite(Task writeTask)
+        {
+            try { await writeTask; }
+            catch { }
+            if (pendingWriteTask == writeTask) pendingWriteTask = null;
+            if (isClosed) return;
+            deferredStateRefresh = true;
+            RunDeferredRefreshIfNeeded();
+        }
+
+        private async Task<bool> RefreshStateAsync(bool forceAvailability, bool requireFresh = false)
+        {
+            if (isClosed) return false;
+            lastStateReadStartedAt = DateTime.Now;
             int generation = ++refreshGeneration;
             GetAvailability(forceAvailability);
             PlanState state;
-            try { state = await RunScheduler(delegate(SchedulerManager manager) { return manager.GetPlanState(); }); }
+            try
+            {
+                state = await ReadPlanStateAsync(requireFresh);
+            }
             catch
             {
-                if (generation != refreshGeneration) return;
+                if (generation != refreshGeneration || isClosed) return false;
+                if (mode == "Active")
+                {
+                    bool willRetry = currentPlanKind == PlanKind.Awaiting || currentPlanKind == PlanKind.AwaitingResult || currentPlanKind == PlanKind.Executing ||
+                        (currentPlanKind == PlanKind.DuplicateRisk && currentAnyExecuting);
+                    HeaderHint.Text = willRetry ? "状态暂时无法更新，将自动重试" : "本次状态未更新；计划仍由 Windows 保存";
+                    if (currentPlanKind == PlanKind.Awaiting || currentPlanKind == PlanKind.AwaitingResult || currentPlanKind == PlanKind.Executing)
+                        TargetTimeText.Text = "Windows 状态暂时无法读取，稍后会自动重试";
+                    return false;
+                }
                 availability = new HibernateCapability { Kind = CapabilityKind.PlanError, Message = "暂时无法读取休眠计划，请稍后重试。" };
-                ShowUnavailable(); return;
+                ShowUnavailable(); return false;
             }
-            if (generation != refreshGeneration) return;
-            if (state.Kind == PlanKind.Active || state.Kind == PlanKind.Executing || state.Kind == PlanKind.Disabled || state.Kind == PlanKind.DuplicateRisk)
+            if (isClosed || generation != refreshGeneration) return false;
+            if (state.Kind == PlanKind.Active || state.Kind == PlanKind.Awaiting || state.Kind == PlanKind.AwaitingResult || state.Kind == PlanKind.Executing || state.Kind == PlanKind.Disabled || state.Kind == PlanKind.DuplicateRisk)
             {
                 ShowActive(state);
                 if (!availability.Available)
@@ -420,50 +658,76 @@ namespace HibernateTimer
                     ActiveAvailabilityText.Text = "这个计划仍然存在，但休眠功能当前不可用。" + availability.Message + " 取消计划仍需使用下方“取消计划”。";
                     SetVisible(ActiveEnableButton, availability.CanEnable);
                 }
-                return;
+                return true;
             }
-            if (!availability.Available && state.Kind == PlanKind.None) { ShowUnavailable(); return; }
+            if (!availability.Available && state.Kind == PlanKind.None) { ShowUnavailable(); return true; }
             if (!availability.Available)
             {
                 ShowHistory(state); NewPlanButton.Content = availability.CanEnable ? "启用休眠" : "重新检测";
-                HistoryBody.Text += " 当前无法设置新计划：" + availability.Message; return;
+                HistoryBody.Text += " 当前无法设置新计划：" + availability.Message; return true;
             }
             NewPlanButton.Content = "设置新计划";
             if (state.Kind == PlanKind.None) ShowEditor(false); else ShowHistory(state);
+            return true;
         }
 
         private async Task SavePlanAsync()
         {
-            if (isBusy) return; double? minutes = GetMinutes(true); if (!minutes.HasValue) return;
+            if (isBusy) return;
+            if (HasPendingWrite()) { ShowToast("Windows 仍在确认上一次操作，请勿重复提交；完成后会自动刷新。", true); return; }
+            double? minutes = GetMinutes(true); if (!minutes.HasValue) return;
             GetAvailability(true); if (!availability.Available) { ShowToast("Windows 休眠当前不可用，请先重新检测或启用休眠。", true); await RefreshStateAsync(false); return; }
             string original = Convert.ToString(SaveButton.Content); bool wasEdit = editingExisting;
+            bool refreshAfterFailure = false;
             try
             {
                 isBusy = true; ++refreshGeneration; SaveButton.Content = "正在保存…"; SaveButton.IsEnabled = false;
-                RegistrationResult result = await RunScheduler(delegate(SchedulerManager manager) { return manager.RegisterPlan(minutes.Value); });
-                await RefreshStateAsync(false);
+                Task<RegistrationResult> writeTask = RunScheduler(delegate(SchedulerManager manager) { return manager.RegisterPlan(minutes.Value); });
+                if (!await WaitForWriteAsync(writeTask))
+                { ShowToast("Windows 响应较慢，设置结果暂时无法确认。请勿重复提交；可以关闭窗口，稍后重新打开即可核对。", true); return; }
+                RegistrationResult result = await writeTask;
+                bool refreshed = await RefreshStateAsync(false, true);
+                if (!refreshed && result.Status == RegistrationStatus.Verified)
+                    ShowActive(new PlanState { Kind = PlanKind.Active, Target = result.Target });
                 if (result.Status == RegistrationStatus.Uncertain) ShowToast("已尝试保存计划，但暂时无法确认 Windows 中的实际状态。请重新打开程序核对：" + FormatTarget(result.Target), true);
                 else if (result.Status == RegistrationStatus.RolledBack) ShowToast("旧版计划未能清理，因此没有保留新计划，避免出现两次休眠。原计划仍然有效。", true);
                 else if (result.Status == RegistrationStatus.DuplicateRisk) ShowToast("Windows 中可能仍有两个休眠计划，请立即取消全部计划后重新设置。", true);
                 else ShowToast(wasEdit ? "计划已更新：" + FormatTarget(result.Target) : "计划已保存到 Windows，现在可以关闭程序", false);
             }
-            catch (Exception exception) { ShowFriendlyError("设置", exception); }
-            finally { isBusy = false; SaveButton.Content = original; UpdatePreview(false); }
+            catch (Exception exception)
+            {
+                ShowFriendlyError("设置", exception);
+                refreshAfterFailure = exception.Message.IndexOf("safely", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            finally { isBusy = false; SaveButton.Content = original; UpdatePreview(false); RunDeferredRefreshIfNeeded(); }
+            if (refreshAfterFailure) await RefreshStateAsync(false, true);
         }
 
         private async Task CancelPlanAsync()
         {
-            if (isBusy) return; string when = targetTime.HasValue ? FormatTarget(targetTime.Value) : "设定时间";
+            if (isBusy) return;
+            if (HasPendingWrite()) { ShowToast("Windows 仍在确认上一次操作，请勿重复操作；完成后会自动刷新。", true); return; }
+            string when = targetTime.HasValue ? FormatTarget(targetTime.Value) : "设定时间";
             string body = "将从 Windows 删除 " + when + " 的休眠计划。\r\n\r\n如果 Windows 已开始执行，可能来不及阻止本次休眠。";
             if (MessageBox.Show(body, "取消休眠计划？", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
             try
             {
                 isBusy = true; ++refreshGeneration; CancelPlanButton.Content = "正在取消…"; CancelPlanButton.IsEnabled = ModifyButton.IsEnabled = false;
-                PlanState before = await RunScheduler(delegate(SchedulerManager manager) { return manager.GetPlanState(); });
-                if (before.Kind == PlanKind.Executing) { await RefreshStateAsync(false); ShowToast("Windows 已开始执行休眠，现在取消可能来不及。", true); return; }
-                RemovalResult result = await RunScheduler(delegate(SchedulerManager manager) { return manager.RemoveOwnedPlan(); });
-                await RefreshStateAsync(false);
-                if (result.Failed.Count > 0) ShowToast("未能确认全部计划均已删除，仍可能有计划存在。请重新打开后核对。", true);
+                PlanState before = await ReadPlanStateAsync(true);
+                if (before.Kind == PlanKind.AwaitingResult || before.Kind == PlanKind.Executing || (before.Kind == PlanKind.DuplicateRisk && before.AnyExecuting))
+                { ShowActive(before); ShowToast("Windows 已开始处理休眠请求，当前计划不能再可靠取消。", true); return; }
+                if (before.Kind != PlanKind.Active && before.Kind != PlanKind.Awaiting && before.Kind != PlanKind.Disabled && before.Kind != PlanKind.DuplicateRisk)
+                { ShowHistory(before); ShowToast("计划已经结束，已保留执行记录。", false); return; }
+                bool duplicate = before.Kind == PlanKind.DuplicateRisk;
+                Task<RemovalResult> writeTask = RunScheduler(delegate(SchedulerManager manager) { return manager.RemoveOwnedPlan(true, duplicate); });
+                if (!await WaitForWriteAsync(writeTask))
+                { ShowToast("Windows 响应较慢，取消结果暂时无法确认。请勿重复操作；可以关闭窗口，稍后重新打开即可核对。", true); return; }
+                RemovalResult result = await writeTask;
+                bool refreshed = await RefreshStateAsync(false, true);
+                if (!refreshed && result.Removed > 0 && result.Failed.Count == 0 && result.Conflicts.Count == 0 && result.Blocked.Count == 0)
+                    ShowEditor(false);
+                if (result.Blocked.Count > 0) ShowToast("Windows 已在同时启动或结束计划，无法再可靠取消；状态已重新核对。", true);
+                else if (result.Failed.Count > 0) ShowToast("未能确认全部计划均已删除，仍可能有计划存在。请重新打开后核对。", true);
                 else if (result.Conflicts.Count > 0) ShowToast("本工具的计划已删除；另有同名任务属于其他程序，为避免误删，已保留。", true);
                 else if (result.Removed > 0) ShowToast("计划已从 Windows 删除。若休眠已在同时启动，本次操作可能来不及阻止。", false);
                 else ShowToast("计划已经不存在，无需再次取消。", false);
@@ -471,26 +735,31 @@ namespace HibernateTimer
             catch (Exception exception) { ShowFriendlyError("取消", exception); }
             finally
             {
-                isBusy = false; CancelPlanButton.Content = "取消计划";
-                CancelPlanButton.IsEnabled = mode == "Active";
-                ModifyButton.IsEnabled = mode == "Active" && (ActiveStatus.Text == "计划已生效" || ActiveStatus.Text == "计划已停用");
+                isBusy = false; CancelPlanButton.Content = currentPlanKind == PlanKind.DuplicateRisk ? "取消全部计划" : "取消计划";
+                CancelPlanButton.IsEnabled = mode == "Active" && currentPlanKind != PlanKind.AwaitingResult && currentPlanKind != PlanKind.Executing && !(currentPlanKind == PlanKind.DuplicateRisk && currentAnyExecuting);
+                ModifyButton.IsEnabled = CanModifyCurrentPlan();
+                RunDeferredRefreshIfNeeded();
             }
         }
 
         private async Task ClearRecordAsync()
         {
             if (isBusy) return;
+            if (HasPendingWrite()) { ShowToast("Windows 仍在确认上一次操作，请勿重复操作；完成后会自动刷新。", true); return; }
             try
             {
                 isBusy = true; ++refreshGeneration; ClearRecordButton.IsEnabled = false;
-                PlanState state = await RunScheduler(delegate(SchedulerManager manager) { return manager.GetPlanState(); });
-                if (state.Kind == PlanKind.Active || state.Kind == PlanKind.Executing || state.Kind == PlanKind.Disabled || state.Kind == PlanKind.DuplicateRisk) throw new InvalidOperationException("活动计划不能作为历史记录清除");
-                RemovalResult result = await RunScheduler(delegate(SchedulerManager manager) { return manager.RemoveOwnedPlan(); }); await RefreshStateAsync(false);
+                PlanState state = await ReadPlanStateAsync(true);
+                if (state.Kind == PlanKind.Active || state.Kind == PlanKind.Awaiting || state.Kind == PlanKind.AwaitingResult || state.Kind == PlanKind.Executing || state.Kind == PlanKind.Disabled || state.Kind == PlanKind.DuplicateRisk) throw new InvalidOperationException("活动计划不能作为历史记录清除");
+                Task<RemovalResult> writeTask = RunScheduler(delegate(SchedulerManager manager) { return manager.RemoveOwnedPlan(false, true); });
+                if (!await WaitForWriteAsync(writeTask))
+                { ShowToast("Windows 响应较慢，清除结果暂时无法确认。请勿重复操作；可以关闭窗口，稍后重新打开即可核对。", true); return; }
+                RemovalResult result = await writeTask; await RefreshStateAsync(false, true);
                 if (result.Failed.Count > 0) ShowToast("部分旧记录未能清理，请稍后重试。", true);
                 else ShowToast(result.Removed > 0 ? "记录已清除。" : "记录已经不存在。", false);
             }
             catch (Exception exception) { ShowFriendlyError("清除", exception); }
-            finally { isBusy = false; ClearRecordButton.IsEnabled = true; }
+            finally { isBusy = false; ClearRecordButton.IsEnabled = true; RunDeferredRefreshIfNeeded(); }
         }
 
         private async Task EnableHibernateAsync()
@@ -511,6 +780,7 @@ namespace HibernateTimer
             {
                 isBusy = false; EnableHibernateButton.IsEnabled = ActiveEnableButton.IsEnabled = true;
                 EnableHibernateButton.Content = ActiveEnableButton.Content = "启用休眠";
+                RunDeferredRefreshIfNeeded();
             }
         }
 
