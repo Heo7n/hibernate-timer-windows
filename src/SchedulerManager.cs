@@ -243,25 +243,16 @@ namespace HibernateTimer
             TaskSnapshot existing = GetTaskSnapshot(taskName);
             if (existing != null && !IsOwned(existing, false)) throw new InvalidOperationException("Task ownership conflict");
             TaskSnapshot legacy = GetOwnedLegacySnapshot();
-            bool legacyRemoved = false;
-            if (legacy != null && legacy.Name != taskName)
+            // Updating an owned legacy task in place is the only crash-consistent migration
+            // strategy available through Task Scheduler: delete-then-create can lose the plan,
+            // while create-then-delete can execute it twice if the process stops in between.
+            // A later plan created after this legacy definition is cleared will use the SID name.
+            bool registrationIsLegacy = existing == null && legacy != null;
+            string registrationName = registrationIsLegacy ? legacyTaskName : taskName;
+            if (registrationIsLegacy)
             {
-                // Remove the legacy definition before creating the SID-scoped task. This ordering
-                // is crash-consistent: interruption can temporarily leave no plan, but never two.
                 TaskSnapshot latestLegacy = GetOwnedLegacySnapshot();
-                DateTime? legacyTarget = GetTarget(latestLegacy);
                 EnsureSnapshotMayBeReplaced(latestLegacy);
-                try { Folder.DeleteTask(legacy.Name, 0); }
-                catch (Exception exception) { if (!IsTaskNotFound(exception)) ResetConnection(); }
-                TaskSnapshot remainingLegacy = GetTaskSnapshot(legacy.Name);
-                if (remainingLegacy != null)
-                {
-                    if (!IsOwned(remainingLegacy, true)) throw new InvalidOperationException("Legacy task ownership conflict");
-                    throw new InvalidOperationException("Legacy task cleanup failed");
-                }
-                legacyRemoved = true;
-                if (!legacyTarget.HasValue || legacyTarget.Value <= DateTime.Now.AddMinutes(1))
-                    throw new InvalidOperationException("Plan is too close to execution to change safely");
             }
             dynamic folder = Folder;
             dynamic definition = Service.NewTask(0);
@@ -291,7 +282,7 @@ namespace HibernateTimer
             Exception registrationError = null;
             try
             {
-                folder.RegisterTaskDefinition(taskName, definition, 6, null, null, 3, null);
+                folder.RegisterTaskDefinition(registrationName, definition, 6, null, null, 3, null);
             }
             catch (Exception exception)
             {
@@ -304,19 +295,14 @@ namespace HibernateTimer
             ResetConnection();
             TaskSnapshot verify = null;
             Exception verificationError = null;
-            try { verify = GetOwnedSnapshot(taskName, false); }
+            try { verify = GetOwnedSnapshot(registrationName, registrationIsLegacy); }
             catch (Exception exception) { verificationError = exception; }
-            if (!ValidVerification(verify, target, registrationSource))
+            if (!ValidVerification(verify, target, registrationSource, registrationIsLegacy))
             {
                 // A successful reconciliation that proves the requested plan is absent turns a
                 // registration exception into a definite failure. A failed reconciliation remains uncertain.
                 if (verificationError == null)
                 {
-                    if (verify == null && legacyRemoved && !String.IsNullOrWhiteSpace(legacy.Xml))
-                    {
-                        try { Folder.RegisterTask(legacy.Name, legacy.Xml, 6, null, null, 3, null); }
-                        catch { ResetConnection(); }
-                    }
                     if (registrationError != null) throw registrationError;
                     throw new InvalidOperationException("Task registration could not be verified");
                 }
@@ -350,10 +336,10 @@ namespace HibernateTimer
                 throw new InvalidOperationException("Plan can no longer be changed safely");
         }
 
-        private bool ValidVerification(TaskSnapshot snapshot, DateTime target, string registrationSource)
+        private bool ValidVerification(TaskSnapshot snapshot, DateTime target, string registrationSource, bool legacy)
         {
             DateTime start;
-            return snapshot != null && IsOwned(snapshot, false) &&
+            return snapshot != null && IsOwned(snapshot, legacy) &&
                 String.Equals(snapshot.Source, registrationSource, StringComparison.Ordinal) &&
                 DateTime.TryParse(snapshot.StartBoundary, out start) &&
                 Math.Abs((start - target).TotalSeconds) <= 1 &&

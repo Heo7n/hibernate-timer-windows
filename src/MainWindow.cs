@@ -598,7 +598,7 @@ namespace HibernateTimer
             return pendingWriteTask != null && !pendingWriteTask.IsCompleted;
         }
 
-        private async Task<bool> WaitForWriteAsync(Task writeTask)
+        private async Task<bool> WaitForWriteAsync(Task writeTask, bool forceAvailabilityAfterCompletion = false)
         {
             pendingWriteTask = writeTask;
             Task completed = await Task.WhenAny(writeTask, Task.Delay(TimeSpan.FromSeconds(8)));
@@ -608,17 +608,18 @@ namespace HibernateTimer
                 finally { if (pendingWriteTask == writeTask) pendingWriteTask = null; }
                 return true;
             }
-            ObserveTimedOutWrite(writeTask);
+            ObserveTimedOutWrite(writeTask, forceAvailabilityAfterCompletion);
             return false;
         }
 
-        private async void ObserveTimedOutWrite(Task writeTask)
+        private async void ObserveTimedOutWrite(Task writeTask, bool forceAvailabilityAfterCompletion)
         {
             try { await writeTask; }
             catch { }
             if (pendingWriteTask == writeTask) pendingWriteTask = null;
             if (isClosed) return;
             deferredStateRefresh = true;
+            deferredForceAvailability |= forceAvailabilityAfterCompletion;
             RunDeferredRefreshIfNeeded();
         }
 
@@ -764,14 +765,19 @@ namespace HibernateTimer
 
         private async Task EnableHibernateAsync()
         {
-            if (isBusy || MessageBox.Show("启用休眠需要 Windows 管理员许可，是否继续？", "启用休眠", MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            if (isBusy) return;
+            if (HasPendingWrite()) { ShowToast("Windows 仍在完成上一次系统操作，请勿重复提交；完成后会自动刷新。", true); return; }
+            if (MessageBox.Show("启用休眠需要 Windows 管理员许可，是否继续？", "启用休眠", MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.No) != MessageBoxResult.Yes) return;
             try
             {
                 isBusy = true; ++refreshGeneration; EnableHibernateButton.IsEnabled = ActiveEnableButton.IsEnabled = false;
                 EnableHibernateButton.Content = ActiveEnableButton.Content = "等待 Windows…";
                 var info = new ProcessStartInfo(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "powercfg.exe"), "/hibernate on")
                 { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
-                int exitCode = await Task.Run(delegate { using (Process process = Process.Start(info)) { process.WaitForExit(); return process.ExitCode; } });
+                Task<int> writeTask = Task.Run(delegate { using (Process process = Process.Start(info)) { process.WaitForExit(); return process.ExitCode; } });
+                if (!await WaitForWriteAsync(writeTask, true))
+                { ShowToast("Windows 响应较慢，启用结果暂时无法确认。请勿重复操作；可以关闭窗口，稍后重新打开即可核对。", true); return; }
+                int exitCode = await writeTask;
                 if (exitCode == 0) { await RefreshStateAsync(true); ShowToast(availability.Available ? "休眠已启用。" : "Windows 已完成操作，但休眠仍不可用，请检查系统策略。", !availability.Available); }
                 else ShowToast("没有启用成功，可能受系统策略限制。", true);
             }
